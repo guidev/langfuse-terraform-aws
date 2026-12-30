@@ -11,7 +11,7 @@ This module aims to provide a production-ready, secure, and scalable deployment 
 
 ```hcl
 module "langfuse" {
-  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.9"
+  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.17"
 
   domain = "langfuse.example.com"
 
@@ -40,11 +40,11 @@ module "langfuse" {
   cache_instance_count = 2
 
   # Optional: Configure Langfuse Helm chart version
-  langfuse_helm_chart_version = "2.2.1"
+  langfuse_helm_chart_version = "2.4.3"
 
   # Optional: Pin the Langfuse application version. Defaults to the latest
   # release at the time this module version was published.
-  app_version = "4.72.0"
+  app_version = "4.106.0"
   
   # Optional: Activate additional log tables in ClickHouse. Will increase EFS costs, but may aid in debugging.
   enable_clickhouse_log_tables = false  # Set to true to have additional logs.
@@ -63,6 +63,10 @@ module "langfuse" {
   ai_features_model       = "eu.anthropic.claude-opus-5"
   ai_features_small_model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
   enable_in_app_agent     = true
+
+  # Optional: Deploy the Langfuse AI gateway on gateway.<domain> (dedicated ALB)
+  # enable_ai_gateway = true
+  # gateway_domain    = "gateway.langfuse.example.com" # Defaults to gateway.<domain>
 
   # Optional: Add additional environment variables
   additional_env = [
@@ -168,7 +172,7 @@ If you already have a VPC and want to deploy Langfuse into it, you can provide t
 
 ```hcl
 module "langfuse" {
-  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.9"
+  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.17"
 
   domain = "langfuse.example.com"
 
@@ -224,6 +228,8 @@ provider "helm" {
 
 > :information_source: For more information on Langfuse's architecture, please check [the official documentation](https://langfuse.com/self-hosting#architecture)
 
+When `enable_ai_gateway = true`, the module also deploys the Langfuse AI gateway in EKS Fargate behind a dedicated Application Load Balancer on `gateway_domain` (default `gateway.<domain>`), with a 620s idle timeout for streaming LLM responses and `/ready` health checks. Unless `skip_dns_setup = true`, the module provisions a dedicated ACM certificate (with Route53 DNS validation) and a Route53 alias record for `gateway_domain`.
+
 ## Resource Configuration
 
 This module provides configurable resource allocation for all container workloads to ensure optimal performance in production environments. On AWS EKS Fargate, resource requests and limits are set to the same value for each container.
@@ -231,7 +237,7 @@ The default values are based on the recommendations from the [Langfuse K8s docum
 
 ### Default Resource Allocations
 
-- **Langfuse containers** (web and worker): 2 CPU, 4 GiB memory
+- **Langfuse containers** (web, worker, and AI gateway when enabled): 2 CPU, 4 GiB memory
 - **ClickHouse containers**: 2 CPU, 8 GiB memory
 - **ClickHouse Keeper containers**: 1 CPU, 2 GiB memory
 
@@ -282,7 +288,7 @@ off by default. See the
 ```hcl
 module "langfuse" {
   # ...
-  app_version = "4.72.0" # or newer
+  app_version = "4.106.0" # or newer
 
   enable_ai_features   = true
   ai_features_provider = "bedrock"
@@ -386,6 +392,31 @@ deploy. Treat the image as part of the deployment rather than one-time setup: th
 not currently verify that the guest runtime matches its own version, so an image left behind
 by an upgrade surfaces as file or bash tools misbehaving rather than as a clear error.
 
+### AI Gateway
+
+Set `enable_ai_gateway = true` to deploy the Langfuse AI gateway alongside Langfuse (off by
+default, requires Helm chart `>= 2.3`).
+
+```hcl
+module "langfuse" {
+  # ...
+  enable_ai_gateway = true
+
+  # Optional: defaults to gateway.<domain>
+  # gateway_domain = "llm.langfuse.example.com"
+}
+```
+
+When enabled, the module:
+
+- Enables `langfuse.gateway` and its Kubernetes Ingress in the Langfuse Helm chart on `gateway_domain` (`gateway.<domain>` by default).
+- Provisions a dedicated ALB for the gateway — separate from web's ALB so web keeps its default idle timeout — configured with a 620s idle timeout (to accommodate streaming responses up to 600s), `/ready` health checks, and the same `alb_scheme`, `ingress_inbound_cidrs`, TLS, and HTTPS redirect settings as web.
+- Creates a dedicated ACM certificate for `gateway_domain` (with DNS validation in the module's Route53 zone, leaving web's certificate untouched) and a Route53 alias record pointing `gateway_domain` at the gateway ALB.
+
+When `skip_dns_setup = true`, provide `gateway_certificate_arn` (or ensure `certificate_arn`
+also covers `gateway_domain`) and point your external DNS record for `gateway_domain` at the
+`gateway_load_balancer_dns_name` (and `gateway_load_balancer_zone_id` for Route53) outputs.
+
 ### Customizing Resources
 
 You can override any of the resource configurations by setting the appropriate variables.
@@ -393,7 +424,7 @@ For example, to increase ClickHouse Keeper resources:
 
 ```hcl
 module "langfuse" {
-  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.9"
+  source = "github.com/langfuse/langfuse-terraform-aws?ref=1.2.17"
 
   domain = "langfuse.example.com"
 
@@ -417,6 +448,7 @@ This module creates a complete Langfuse stack with the following components:
 - Required IAM roles and security groups
 - Optional tenant-isolated AWS Lambda executors for code-based evals
 - Optional AWS Lambda MicroVM sandbox for the in-app agent's code execution tools
+- Optional Langfuse AI gateway on a dedicated ALB
 - AWS Load Balancer Controller for ingress
 - EFS CSI Driver for persistent storage
 
@@ -427,7 +459,7 @@ The module deploys the Langfuse Helm chart v2 (`langfuse_helm_chart_version`), w
 ```hcl
 module "langfuse" {
   # ...
-  app_version = "4.72.0"
+  app_version = "4.106.0"
 }
 ```
 
@@ -527,8 +559,8 @@ A destroy that appears stuck is usually just working through these — do **not*
 | helm_release_timeout              | Seconds to wait for the Langfuse Helm release to become ready                                                                                            | number       | 900                                                                                  |    no    |
 | postgres_version                  | PostgreSQL engine version to use                                                                                                                         | string       | "15.12"                                                                              |    no    |
 | additional_env                    | Additional environment variables to set on Langfuse pods                                                                                                 | list(object) | []                                                                                   |    no    |
-| skip_dns_setup                    | Skip the Route53 zone, ACM certificate, DNS validation records and the ALB alias record, for externally managed DNS. Requires certificate_arn.           | bool         | false                                                                                |    no    |
-| certificate_arn                   | ARN of an existing, externally managed ACM certificate. Required when skip_dns_setup is true.                                                            | string       | null                                                                                 |    no    |
+| skip_dns_setup                    | Skip the Route53 zone, ACM certificate, DNS validation records and the ALB alias records, for externally managed DNS. Requires certificate_arn.           | bool         | false                                                                                |    no    |
+| certificate_arn                   | ARN of an existing, externally managed ACM certificate. Required when skip_dns_setup is true (must also cover gateway_domain if enable_ai_gateway is true and gateway_certificate_arn is unset). | string       | null                                                                                 |    no    |
 | name                              | Name prefix for resources                                                                                                                                | string       | "langfuse"                                                                           |    no    |
 | domain                            | Domain name used for resource naming                                                                                                                     | string       | n/a                                                                                  |   yes    |
 | vpc_cidr                          | CIDR block for VPC                                                                                                                                       | string       | "10.0.0.0/16"                                                                        |    no    |
@@ -538,6 +570,7 @@ A destroy that appears stuck is usually just working through these — do **not*
 | private_route_table_ids           | List of private route table IDs (optional when using existing VPC, for S3 VPC Gateway endpoint)                                                          | list(string) | null                                                                                 |    no    |
 | use_single_nat_gateway            | To use a single NAT Gateway (cheaper) or one per AZ (more resilient)                                                                                     | bool         | true                                                                                 |    no    |
 | kubernetes_version                | Kubernetes version for EKS cluster                                                                                                                       | string       | "1.32"                                                                               |    no    |
+| enable_metrics_server             | Install the EKS metrics-server community add-on to expose the metrics.k8s.io API                                                                         | bool         | false                                                                                |    no    |
 | use_encryption_key                | Whether to use an Encryption key for LLM API credential and integration credential store                                                                 | bool         | true                                                                                 |    no    |
 | fargate_profile_namespaces        | List of namespaces to create Fargate profiles for                                                                                                        | list(string) | ["default", "langfuse", "kube-system", "cert-manager", "clickhouse-operator-system"] |    no    |
 | postgres_instance_count           | Number of PostgreSQL instances                                                                                                                           | number       | 2                                                                                    |    no    |
@@ -546,8 +579,8 @@ A destroy that appears stuck is usually just working through these — do **not*
 | postgres_deletion_protection      | Whether deletion protection is enabled on the Aurora PostgreSQL cluster                                                                                  | bool         | false                                                                                |    no    |
 | cache_node_type                   | ElastiCache node type                                                                                                                                    | string       | "cache.t4g.small"                                                                    |    no    |
 | cache_instance_count              | Number of ElastiCache instances                                                                                                                          | number       | 1                                                                                    |    no    |
-| langfuse_helm_chart_version       | Version of the Langfuse Helm chart to deploy; the AI features need >= 2.1.0                                                                                                             | string       | "2.2.1"                                                                              |    no    |
-| app_version                       | Langfuse application version (Docker image tag) to deploy. Defaults to the latest release at the time this module version was published.                 | string       | "4.14.0"                                                                             |    no    |
+| langfuse_helm_chart_version       | Version of the Langfuse Helm chart to deploy; AI features need >= 2.1.0, AI gateway needs >= 2.3                                                                         | string       | "2.4.3"                                                                              |    no    |
+| app_version                       | Langfuse application version (Docker image tag) to deploy. Defaults to the latest release at the time this module version was published.                 | string       | "4.106.0"                                                                             |    no    |
 | langfuse_cpu                      | CPU allocation for Langfuse containers                                                                                                                   | string       | "2"                                                                                  |    no    |
 | langfuse_memory                   | Memory allocation for Langfuse containers                                                                                                                | string       | "4Gi"                                                                                |    no    |
 | langfuse_web_replicas             | Number of replicas for Langfuse web container                                                                                                            | number       | 1                                                                                    |    no    |
@@ -575,6 +608,7 @@ A destroy that appears stuck is usually just working through these — do **not*
 | redis_multi_az                    | Multi availability zone enabled for the redis cluster                                                                                                    | bool         | false                                                                                |    no    |
 | redis_snapshot_retention_limit    | Days of automatic Redis snapshots to keep (0 disables backups)                                                                                           | number       | 1                                                                                    |    no    |
 | redis_snapshot_window             | Daily UTC window for the automatic Redis snapshot                                                                                                        | string       | "03:00-04:00"                                                                        |    no    |
+| s3_expiration_rules               | Lifecycle rules that delete objects under a prefix after `days`, and their noncurrent versions after `noncurrent_days` (default 1)                      | list(object) | []                                                                                   |    no    |
 | enable_code_based_eval_executors  | Create isolated Lambda executors and configure Langfuse code evals                                                                                        | bool         | false                                                                                |    no    |
 | code_based_eval_vpc_cidr          | Deprecated 1.1.1 name for isolated_execution_vpc_cidr, still honoured                                                                                       | string       | null                                                                                 |    no    |
 | isolated_execution_vpc_cidr       | CIDR for the shared isolated VPC that runs untrusted code (code evaluators and the agent sandbox)                                                         | string       | "10.1.0.0/24"                                                                        |    no    |
@@ -592,6 +626,9 @@ A destroy that appears stuck is usually just working through these — do **not*
 | enable_in_app_agent               | Set LANGFUSE_IN_APP_AGENT_ENABLED on web and worker. Requires enable_ai_features and Langfuse >= 4.25                                                     | bool         | false                                                                                |    no    |
 | enable_agent_sandbox_microvm      | Create the Lambda MicroVM sandbox for the in-app agent's code execution tools. Image build is out of band                                                  | bool         | false                                                                                |    no    |
 | agent_sandbox_image_name          | Lambda MicroVM image name used to construct the image ARN                                                                                                 | string       | "langfuse-in-app-agent-sandbox"                                                      |    no    |
+| enable_ai_gateway                 | Deploy the Langfuse AI gateway behind a dedicated ALB on gateway_domain with its own ACM cert and Route53 record. Requires Helm chart >= 2.3              | bool         | false                                                                                |    no    |
+| gateway_domain                    | Domain name for the Langfuse AI gateway; defaults to `gateway.<domain>`                                                                                   | string       | null                                                                                 |    no    |
+| gateway_certificate_arn           | ARN of an externally managed ACM certificate for gateway_domain when skip_dns_setup and enable_ai_gateway are true; defaults to certificate_arn           | string       | null                                                                                 |    no    |
 
 ## Outputs
 
@@ -608,6 +645,9 @@ A destroy that appears stuck is usually just working through these — do **not*
 | route53_nameservers    | Route53 zone nameservers (null when skip_dns_setup) |
 | load_balancer_dns_name | DNS name of the Langfuse ALB     |
 | load_balancer_zone_id  | Hosted zone ID of the ALB, for external Route53 alias records |
+| gateway_url            | Public HTTPS URL of the Langfuse AI gateway (null when disabled) |
+| gateway_load_balancer_dns_name | DNS name of the AI gateway ALB (null when disabled) |
+| gateway_load_balancer_zone_id  | Hosted zone ID of the AI gateway ALB, for external Route53 alias records (null when disabled) |
 
 ## Support
 
